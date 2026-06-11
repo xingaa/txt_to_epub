@@ -9,7 +9,9 @@ import uuid
 import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import quote, unquote
 from xml.etree import ElementTree as ET
 
 
@@ -83,6 +85,14 @@ class EpubChapterRef:
     volume_index: int | None = None
 
 
+@dataclass
+class TextMarkRule:
+    text: str
+    color: str | None
+    bold: bool
+    css_class: str
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Convert a plain text novel into an EPUB file, or update an existing EPUB."
@@ -91,7 +101,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "-o",
         "--output",
-        help="Output .epub path. Defaults to the input filename with an .epub extension.",
+        help=(
+            "Output .epub path. For .txt input, defaults to the input filename with an .epub "
+            "extension. For .epub input, omit this to update the original filename with an "
+            "automatic *_pre_TIMESTAMP backup."
+        ),
     )
     parser.add_argument(
         "--title",
@@ -146,6 +160,23 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--mark-text",
+        action="append",
+        help=(
+            "Highlight specific text globally. Can be repeated. "
+            "Format: text|color|bold, such as \"Hero|#FFD166|bold\". "
+            "Use normal instead of bold to keep normal weight."
+        ),
+    )
+    parser.add_argument(
+        "--clear-mark-text",
+        action="store_true",
+        help=(
+            "Clear existing --mark-text rules when updating an EPUB. "
+            "If used with --mark-text, old rules are cleared before the new ones are applied."
+        ),
+    )
+    parser.add_argument(
         "--chapter-pattern",
         default=DEFAULT_CHAPTER_PATTERN,
         help="Custom regex used to recognize chapter title lines.",
@@ -169,7 +200,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--in-place",
         action="store_true",
-        help="When input is an .epub file, update it in place instead of writing *_updated.epub.",
+        help=(
+            "When input is an .epub file, update the original filename. "
+            "This is now the default when --output is not provided."
+        ),
     )
     return parser.parse_args()
 
@@ -401,7 +435,125 @@ def validate_css_size(size: str) -> str:
     return candidate
 
 
-def highlight_dialogue_text(paragraph: str) -> str:
+def parse_text_mark_bold(value: str) -> bool:
+    candidate = value.strip().lower()
+    if candidate in {"bold", "true", "yes", "y", "1", "加粗"}:
+        return True
+    if candidate in {"normal", "false", "no", "n", "0", "regular", "不加粗"}:
+        return False
+    raise ValueError("Unsupported mark text weight. Use bold or normal.")
+
+
+def make_text_mark_rules(pending_rules: list[tuple[str, str | None, bool]]) -> list[TextMarkRule]:
+    return [
+        TextMarkRule(
+            text=text,
+            color=color,
+            bold=bold,
+            css_class=f"text-mark-{index:03d}",
+        )
+        for index, (text, color, bold) in enumerate(pending_rules, start=1)
+    ]
+
+
+def parse_text_mark_rules(raw_rules: list[str] | None) -> list[TextMarkRule] | None:
+    if not raw_rules:
+        return None
+
+    pending_rules: list[tuple[str, str | None, bool]] = []
+    rule_positions: dict[str, int] = {}
+    for raw_rule in raw_rules:
+        parts = [part.strip() for part in raw_rule.split("|")]
+        if len(parts) > 3:
+            raise ValueError('Unsupported mark text format. Use "text|color|bold".')
+
+        text = parts[0] if parts else ""
+        if not text:
+            raise ValueError("Mark text cannot be empty.")
+
+        color = validate_color_value(parts[1]) if len(parts) >= 2 and parts[1] else None
+        bold = parse_text_mark_bold(parts[2]) if len(parts) >= 3 and parts[2] else True
+        if not color and not bold:
+            raise ValueError("Mark text must set a color, bold, or both.")
+
+        if text in rule_positions:
+            pending_rules[rule_positions[text]] = (text, color, bold)
+        else:
+            rule_positions[text] = len(pending_rules)
+            pending_rules.append((text, color, bold))
+
+    return make_text_mark_rules(pending_rules)
+
+
+def merge_text_mark_rules(
+    existing_rules: list[TextMarkRule],
+    new_rules: list[TextMarkRule],
+) -> list[TextMarkRule]:
+    pending_rules = [(rule.text, rule.color, rule.bold) for rule in existing_rules]
+    rule_positions = {text: index for index, (text, _, _) in enumerate(pending_rules)}
+    for rule in new_rules:
+        item = (rule.text, rule.color, rule.bold)
+        if rule.text in rule_positions:
+            pending_rules[rule_positions[rule.text]] = item
+        else:
+            rule_positions[rule.text] = len(pending_rules)
+            pending_rules.append(item)
+    return make_text_mark_rules(pending_rules)
+
+
+def build_text_mark_css(text_mark_rules: list[TextMarkRule]) -> str:
+    rules: list[str] = []
+    for rule in text_mark_rules:
+        declarations: list[str] = []
+        if rule.color:
+            declarations.append(f"  color: {rule.color};")
+        if rule.bold:
+            declarations.append("  font-weight: 700;")
+        if not declarations:
+            continue
+        color_meta = quote(rule.color, safe="") if rule.color else "-"
+        rules.append(
+            f"/* txt-to-epub-text-mark class={rule.css_class} "
+            f"text={quote(rule.text, safe='')} color={color_meta} "
+            f"bold={1 if rule.bold else 0} */\n"
+            f".{rule.css_class} {{\n{chr(10).join(declarations)}\n}}"
+        )
+    return "\n\n".join(rules)
+
+
+def text_mark_target_pattern(text_mark_rules: list[TextMarkRule]) -> re.Pattern[str] | None:
+    escaped_targets = [escape_text(rule.text) for rule in text_mark_rules]
+    escaped_targets = sorted(set(escaped_targets), key=len, reverse=True)
+    if not escaped_targets:
+        return None
+    return re.compile("|".join(re.escape(target) for target in escaped_targets))
+
+
+def apply_text_marks_to_html_text_nodes(fragment: str, text_mark_rules: list[TextMarkRule]) -> str:
+    if not text_mark_rules:
+        return fragment
+
+    target_to_rule = {escape_text(rule.text): rule for rule in text_mark_rules}
+    pattern = text_mark_target_pattern(text_mark_rules)
+    if not pattern:
+        return fragment
+
+    parts = re.split(r"(<[^>]+>)", fragment)
+    marked: list[str] = []
+    for part in parts:
+        if not part or part.startswith("<"):
+            marked.append(part)
+            continue
+
+        def replace_text(match: re.Match[str]) -> str:
+            rule = target_to_rule[match.group(0)]
+            return f'<span class="text-mark {rule.css_class}">{match.group(0)}</span>'
+
+        marked.append(pattern.sub(replace_text, part))
+    return "".join(marked)
+
+
+def highlight_dialogue_text(paragraph: str, text_mark_rules: list[TextMarkRule] | None = None) -> str:
     parts: list[str] = []
     last_index = 0
     for match in DIALOGUE_PATTERN.finditer(paragraph):
@@ -410,18 +562,31 @@ def highlight_dialogue_text(paragraph: str) -> str:
         parts.append(f'<span class="dialogue-text">{escape_text(match.group(0))}</span>')
         last_index = end
     parts.append(escape_text(paragraph[last_index:]))
-    return "".join(parts)
+    highlighted = "".join(parts)
+    if text_mark_rules:
+        highlighted = apply_text_marks_to_html_text_nodes(highlighted, text_mark_rules)
+    return highlighted
 
 
-def paragraphs_to_html(paragraphs: list[str]) -> str:
+def paragraphs_to_html(
+    paragraphs: list[str],
+    text_mark_rules: list[TextMarkRule] | None = None,
+) -> str:
     if not paragraphs:
         return "<p></p>"
-    return "\n".join(f"<p>{highlight_dialogue_text(paragraph)}</p>" for paragraph in paragraphs)
+    return "\n".join(
+        f"<p>{highlight_dialogue_text(paragraph, text_mark_rules)}</p>"
+        for paragraph in paragraphs
+    )
 
 
-def build_chapter_xhtml(chapter: Chapter, language: str) -> str:
+def build_chapter_xhtml(
+    chapter: Chapter,
+    language: str,
+    text_mark_rules: list[TextMarkRule] | None = None,
+) -> str:
     title = xml_escape(chapter.title)
-    body = paragraphs_to_html(chapter.paragraphs)
+    body = paragraphs_to_html(chapter.paragraphs, text_mark_rules)
     chapter_image = ""
     if chapter.image_href:
         chapter_image = (
@@ -660,7 +825,15 @@ def build_container_xml() -> str:
 """
 
 
-def build_css(dialogue_color: str, chapter_image_size: str) -> str:
+def build_css(
+    dialogue_color: str,
+    chapter_image_size: str,
+    text_mark_rules: list[TextMarkRule] | None = None,
+) -> str:
+    text_mark_css = build_text_mark_css(text_mark_rules or [])
+    if text_mark_css:
+        text_mark_css = f"\n\n{text_mark_css}"
+
     return f"""body {{
   font-family: serif;
   line-height: 1.8;
@@ -712,7 +885,7 @@ p {{
 
 .dialogue-text {{
   color: {dialogue_color};
-}}
+}}{text_mark_css}
 """
 
 
@@ -813,6 +986,22 @@ def zip_join(base_path: str, href: str) -> str:
 
 def zip_relpath(target_path: str, from_path: str) -> str:
     return posixpath.relpath(target_path, posixpath.dirname(from_path))
+
+
+def build_pre_update_backup_path(input_path: Path) -> Path:
+    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    backup_path = input_path.with_name(f"{input_path.stem}_pre_{timestamp}{input_path.suffix}")
+    if not backup_path.exists():
+        return backup_path
+
+    counter = 2
+    while True:
+        candidate = input_path.with_name(
+            f"{input_path.stem}_pre_{timestamp}_{counter}{input_path.suffix}"
+        )
+        if not candidate.exists():
+            return candidate
+        counter += 1
 
 
 def get_epub_package_path(epub: zipfile.ZipFile) -> str:
@@ -987,6 +1176,32 @@ def remove_css_rule(css: str, selector: str) -> str:
     ).strip()
 
 
+def remove_text_mark_css_rules(css: str) -> str:
+    cleaned = re.sub(
+        r"/\*\s*txt-to-epub-text-mark\b.*?\*/\s*",
+        "",
+        css,
+        flags=re.DOTALL,
+    )
+    return re.sub(
+        r"\.text-mark-[A-Za-z0-9_-]+\s*\{[^}]*\}\s*",
+        "",
+        cleaned,
+        flags=re.DOTALL,
+    ).strip()
+
+
+def find_css_property_in_body(body: str, property_name: str) -> str | None:
+    property_match = re.search(
+        rf"(?:^|;)\s*{re.escape(property_name)}\s*:\s*([^;]+)",
+        body,
+        flags=re.IGNORECASE,
+    )
+    if property_match:
+        return property_match.group(1).strip()
+    return None
+
+
 def find_css_property(css: str, selector: str, property_name: str) -> str | None:
     matches = re.findall(
         rf"{re.escape(selector)}\s*\{{([^}}]*)\}}",
@@ -1004,11 +1219,99 @@ def find_css_property(css: str, selector: str, property_name: str) -> str | None
     return None
 
 
+def is_bold_css_value(value: str | None) -> bool:
+    if not value:
+        return False
+    candidate = value.strip().lower()
+    if candidate in {"bold", "bolder"}:
+        return True
+    if candidate.isdigit():
+        return int(candidate) >= 600
+    return False
+
+
+def parse_text_mark_rules_from_metadata(css: str) -> list[TextMarkRule]:
+    pending_rules: list[tuple[str, str | None, bool]] = []
+    for match in re.finditer(
+        r"/\*\s*txt-to-epub-text-mark\s+class=([A-Za-z0-9_-]+)\s+"
+        r"text=([^\s]+)\s+color=([^\s]+)\s+bold=([01])\s*\*/",
+        css,
+        flags=re.IGNORECASE,
+    ):
+        text = unquote(match.group(2))
+        if not text:
+            continue
+        color = None if match.group(3) == "-" else unquote(match.group(3))
+        bold = match.group(4) == "1"
+        pending_rules.append((text, color, bold))
+    return make_text_mark_rules(pending_rules)
+
+
+def parse_text_mark_style_map(css: str) -> dict[str, tuple[str | None, bool]]:
+    style_map: dict[str, tuple[str | None, bool]] = {}
+    for match in re.finditer(
+        r"\.(text-mark-[A-Za-z0-9_-]+)\s*\{([^}]*)\}",
+        css,
+        flags=re.DOTALL,
+    ):
+        body = match.group(2)
+        color = find_css_property_in_body(body, "color")
+        bold = is_bold_css_value(find_css_property_in_body(body, "font-weight"))
+        style_map[match.group(1)] = (color, bold)
+    return style_map
+
+
+def extract_text_mark_targets_from_xhtml(xhtml: str) -> dict[str, str]:
+    targets: dict[str, str] = {}
+    for match in re.finditer(r"<span\b([^>]*)>(.*?)</span>", xhtml, flags=re.IGNORECASE | re.DOTALL):
+        class_match = re.search(r"\bclass=(['\"])(.*?)\1", match.group(1), flags=re.IGNORECASE)
+        if not class_match:
+            continue
+        class_names = class_match.group(2).split()
+        mark_class = next((name for name in class_names if name.startswith("text-mark-")), None)
+        if not mark_class or mark_class in targets:
+            continue
+        text = strip_html_tags(match.group(2))
+        if text:
+            targets[mark_class] = text
+    return targets
+
+
+def extract_existing_text_mark_rules(
+    epub: zipfile.ZipFile,
+    chapter_refs: list[EpubChapterRef],
+    existing_css: str,
+) -> list[TextMarkRule]:
+    metadata_rules = parse_text_mark_rules_from_metadata(existing_css)
+    if metadata_rules:
+        return metadata_rules
+
+    style_map = parse_text_mark_style_map(existing_css)
+    if not style_map:
+        return []
+
+    targets: dict[str, str] = {}
+    for chapter_ref in chapter_refs:
+        xhtml = epub.read(chapter_ref.path).decode("utf-8", errors="replace")
+        for css_class, text in extract_text_mark_targets_from_xhtml(xhtml).items():
+            targets.setdefault(css_class, text)
+
+    pending_rules: list[tuple[str, str | None, bool]] = []
+    for css_class in sorted(style_map):
+        text = targets.get(css_class)
+        if not text:
+            continue
+        color, bold = style_map[css_class]
+        pending_rules.append((text, color, bold))
+    return make_text_mark_rules(pending_rules)
+
+
 def build_update_css(
     existing_css: str,
     dialogue_color: str | None,
     include_chapter_image_styles: bool,
     chapter_image_size: str | None,
+    text_mark_rules: list[TextMarkRule] | None,
 ) -> str:
     rules: list[str] = []
     preserved_rules = extract_managed_css(existing_css)
@@ -1045,6 +1348,11 @@ def build_update_css(
 }}
 """
         )
+    if text_mark_rules is not None:
+        preserved_rules = remove_text_mark_css_rules(preserved_rules)
+        text_mark_css = build_text_mark_css(text_mark_rules)
+        if text_mark_css:
+            rules.append(f"{text_mark_css}\n")
 
     if preserved_rules:
         rules.insert(0, preserved_rules)
@@ -1060,6 +1368,8 @@ def build_update_css(
         existing_css,
         flags=re.DOTALL,
     ).rstrip()
+    if text_mark_rules is not None:
+        cleaned = remove_text_mark_css_rules(cleaned).rstrip()
     return f"{cleaned}\n{managed_block}".lstrip()
 
 
@@ -1139,6 +1449,80 @@ def update_ncx_title(ncx: str, title: str) -> str:
     )
 
 
+def html_attr_value(attrs: list[tuple[str, str | None]], attr_name: str) -> str:
+    for name, value in attrs:
+        if name.lower() == attr_name and value is not None:
+            return value
+    return ""
+
+
+def rebuild_start_tag(tag: str, attrs: list[tuple[str, str | None]], self_closing: bool = False) -> str:
+    attr_text = "".join(
+        f' {name}="{html.escape(value, quote=True)}"' if value is not None else f" {name}"
+        for name, value in attrs
+    )
+    return f"<{tag}{attr_text}{'/' if self_closing else ''}>"
+
+
+def should_unwrap_generated_span(attrs: list[tuple[str, str | None]], class_names: set[str]) -> bool:
+    tokens = set(html_attr_value(attrs, "class").split())
+    if "text-mark" in class_names and (
+        "text-mark" in tokens or any(token.startswith("text-mark-") for token in tokens)
+    ):
+        return True
+    return bool(tokens.intersection(class_names))
+
+
+class GeneratedSpanUnwrapper(HTMLParser):
+    def __init__(self, class_names: set[str]) -> None:
+        super().__init__(convert_charrefs=False)
+        self.class_names = class_names
+        self.output: list[str] = []
+        self.span_unwrap_stack: list[bool] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "span":
+            unwrap = should_unwrap_generated_span(attrs, self.class_names)
+            self.span_unwrap_stack.append(unwrap)
+            if unwrap:
+                return
+        self.output.append(rebuild_start_tag(tag, attrs))
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "span" and should_unwrap_generated_span(attrs, self.class_names):
+            return
+        self.output.append(rebuild_start_tag(tag, attrs, self_closing=True))
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "span" and self.span_unwrap_stack:
+            unwrap = self.span_unwrap_stack.pop()
+            if unwrap:
+                return
+        self.output.append(f"</{tag}>")
+
+    def handle_data(self, data: str) -> None:
+        self.output.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        self.output.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        self.output.append(f"&#{name};")
+
+    def handle_comment(self, data: str) -> None:
+        self.output.append(f"<!--{data}-->")
+
+    def handle_decl(self, decl: str) -> None:
+        self.output.append(f"<!{decl}>")
+
+
+def unwrap_generated_spans(fragment: str, class_names: set[str]) -> str:
+    parser = GeneratedSpanUnwrapper(class_names)
+    parser.feed(fragment)
+    parser.close()
+    return "".join(parser.output)
+
+
 def highlight_html_text_nodes(fragment: str) -> str:
     parts = re.split(r"(<[^>]+>)", fragment)
     highlighted: list[str] = []
@@ -1155,17 +1539,38 @@ def highlight_html_text_nodes(fragment: str) -> str:
     return "".join(highlighted)
 
 
+def has_span_class(fragment: str, class_name: str) -> bool:
+    return bool(
+        re.search(
+            rf"<span\b[^>]*\bclass=(['\"])(?=[^'\"]*\b{re.escape(class_name)}\b)[^'\"]*\1",
+            fragment,
+            flags=re.IGNORECASE,
+        )
+    )
+
+
 def highlight_dialogue_in_xhtml(xhtml: str) -> str:
-    stripped = re.sub(
-        r'<span\s+class=["\']dialogue-text["\']>(.*?)</span>',
-        r"\1",
+    return re.sub(
+        r"(<p\b[^>]*>)(.*?)(</p>)",
+        lambda match: (
+            f"{match.group(1)}"
+            f"{match.group(2) if has_span_class(match.group(2), 'dialogue-text') else highlight_html_text_nodes(match.group(2))}"
+            f"{match.group(3)}"
+        ),
         xhtml,
         flags=re.IGNORECASE | re.DOTALL,
     )
+
+
+def apply_text_marks_in_xhtml(xhtml: str, text_mark_rules: list[TextMarkRule]) -> str:
     return re.sub(
         r"(<p\b[^>]*>)(.*?)(</p>)",
-        lambda match: f"{match.group(1)}{highlight_html_text_nodes(match.group(2))}{match.group(3)}",
-        stripped,
+        lambda match: (
+            f"{match.group(1)}"
+            f"{apply_text_marks_to_html_text_nodes(unwrap_generated_spans(match.group(2), {'text-mark'}), text_mark_rules)}"
+            f"{match.group(3)}"
+        ),
+        xhtml,
         flags=re.IGNORECASE | re.DOTALL,
     )
 
@@ -1287,6 +1692,8 @@ def update_existing_epub(
     volume_image_dir: Path | None,
     chapter_image_size: str | None,
     dialogue_color: str | None,
+    text_mark_rules: list[TextMarkRule] | None,
+    clear_mark_text: bool,
 ) -> tuple[int, int, bool, bool]:
     if cover_path:
         require_supported_image(cover_path, "cover image")
@@ -1307,8 +1714,28 @@ def update_existing_epub(
         images_dir = zip_join(package_path, "images")
         has_chapter_image_update = bool(chapter_image_dir or chapter_image_path or volume_image_dir)
         has_chapter_style_update = bool(has_chapter_image_update or chapter_image_size)
-        should_update_css = bool(has_chapter_style_update or dialogue_color)
-        should_update_chapters = bool(has_chapter_image_update or dialogue_color)
+        has_text_mark_update = bool(text_mark_rules is not None or clear_mark_text)
+        effective_text_mark_rules = text_mark_rules
+        existing_css = ""
+        if should_read_css := bool(has_chapter_style_update or dialogue_color or has_text_mark_update):
+            if css_path in source.namelist():
+                existing_css = source.read(css_path).decode("utf-8", errors="replace")
+        if has_text_mark_update:
+            if clear_mark_text:
+                effective_text_mark_rules = text_mark_rules or []
+            else:
+                existing_text_mark_rules = extract_existing_text_mark_rules(
+                    source,
+                    chapter_refs,
+                    existing_css,
+                )
+                effective_text_mark_rules = merge_text_mark_rules(
+                    existing_text_mark_rules,
+                    text_mark_rules or [],
+                )
+
+        should_update_css = bool(has_chapter_style_update or dialogue_color or has_text_mark_update)
+        should_update_chapters = bool(has_chapter_image_update or dialogue_color or has_text_mark_update)
 
         replacements: dict[str, bytes] = {}
         new_manifest_items: list[tuple[str, str, str, str]] = []
@@ -1317,14 +1744,12 @@ def update_existing_epub(
         opf_text, metadata_updated = update_opf_metadata(opf_text, title, author, language)
 
         if should_update_css:
-            existing_css = ""
-            if css_path in source.namelist():
-                existing_css = source.read(css_path).decode("utf-8", errors="replace")
             replacements[css_path] = build_update_css(
                 existing_css,
                 dialogue_color,
                 has_chapter_style_update,
                 chapter_image_size,
+                effective_text_mark_rules,
             ).encode("utf-8")
             new_manifest_items.append(("txt-to-epub-css", zip_relpath(css_path, package_path), "text/css", ""))
 
@@ -1404,6 +1829,8 @@ def update_existing_epub(
                     updated = insert_chapter_image(updated, chapter_ref, chapter_image_hrefs.get(chapter_ref.path))
                 if dialogue_color:
                     updated = highlight_dialogue_in_xhtml(updated)
+                if effective_text_mark_rules is not None:
+                    updated = apply_text_marks_in_xhtml(updated, effective_text_mark_rules)
                 replacements[chapter_ref.path] = updated.encode("utf-8")
                 changed_chapter_count += 1
 
@@ -1472,6 +1899,7 @@ def write_epub(
     volume_image_dir: Path | None,
     dialogue_color: str,
     chapter_image_size: str,
+    text_mark_rules: list[TextMarkRule] | None,
 ) -> None:
     book_id = str(uuid.uuid4())
     modified = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1504,7 +1932,7 @@ def write_epub(
         )
         epub.writestr(
             "OEBPS/styles/book.css",
-            build_css(dialogue_color, chapter_image_size),
+            build_css(dialogue_color, chapter_image_size, text_mark_rules),
             compress_type=zipfile.ZIP_DEFLATED,
         )
         epub.writestr("OEBPS/nav.xhtml", nav_xhtml, compress_type=zipfile.ZIP_DEFLATED)
@@ -1539,7 +1967,7 @@ def write_epub(
         for chapter in chapters:
             epub.writestr(
                 f"OEBPS/text/{chapter.file_name}",
-                build_chapter_xhtml(chapter, language),
+                build_chapter_xhtml(chapter, language, text_mark_rules),
                 compress_type=zipfile.ZIP_DEFLATED,
             )
 
@@ -1570,23 +1998,14 @@ def main() -> int:
     )
     dialogue_color = validate_color_value(args.dialogue_color) if args.dialogue_color else None
     chapter_image_size = validate_css_size(args.chapter_image_size) if args.chapter_image_size else None
+    text_mark_rules = parse_text_mark_rules(args.mark_text)
 
     if is_epub_input:
-        output_path = (
-            input_path
-            if args.in_place
-            else (
-                Path(args.output).expanduser().resolve()
-                if args.output
-                else input_path.with_name(f"{input_path.stem}_updated.epub")
-            )
-        )
-        if output_path == input_path and not args.in_place:
-            raise ValueError("Output path must be different from the input path unless --in-place is used.")
-
+        output_path = Path(args.output).expanduser().resolve() if args.output else input_path
+        update_original_file = output_path == input_path
         write_path = (
             input_path.with_name(f".{input_path.stem}.{uuid.uuid4().hex}.tmp.epub")
-            if args.in_place
+            if update_original_file
             else output_path
         )
         chapters_count, images_count, cover_updated, metadata_updated = update_existing_epub(
@@ -1601,12 +2020,23 @@ def main() -> int:
             volume_image_dir=volume_image_dir,
             chapter_image_size=chapter_image_size,
             dialogue_color=dialogue_color,
+            text_mark_rules=text_mark_rules,
+            clear_mark_text=args.clear_mark_text,
         )
-        if args.in_place:
-            write_path.replace(input_path)
-            output_path = input_path
+        backup_path: Path | None = None
+        if update_original_file:
+            backup_path = build_pre_update_backup_path(input_path)
+            try:
+                input_path.replace(backup_path)
+                write_path.replace(input_path)
+            except Exception:
+                if not input_path.exists() and backup_path.exists():
+                    backup_path.replace(input_path)
+                raise
 
         print(f"Updated: {output_path}")
+        if backup_path:
+            print(f"Backup: {backup_path}")
         print(f"Chapters touched: {chapters_count}")
         print(f"Chapter images added/replaced: {images_count}")
         print(f"Cover updated: {'yes' if cover_updated else 'no'}")
@@ -1648,6 +2078,7 @@ def main() -> int:
         volume_image_dir=volume_image_dir,
         dialogue_color=dialogue_color,
         chapter_image_size=chapter_image_size,
+        text_mark_rules=text_mark_rules,
     )
 
     print(f"Created: {output_path}")

@@ -20,6 +20,7 @@
 - 支持“每卷共用一张章节图”
 - 支持“每章单独一张章节图”
 - 自动高亮带引号的对白文本
+- 给指定文案单独设置字体颜色和加粗
 
 ## 目录建议
 
@@ -61,16 +62,25 @@ python .\txt_to_epub.py .\你的小说.txt --title "书名" --author "作者"
 
 如果输入文件是 `.epub`，脚本会自动进入“更新模式”，不会重新从 `txt` 转换。
 
-默认行为是另存为 `原文件名_updated.epub`：
+默认行为是保留原文件名作为最新版，并把修改前的 EPUB 自动备份为 `原文件名_pre_年月日时分秒.epub`：
 
 ```powershell
 python .\txt_to_epub.py .\半成品.epub --dialogue-color "#FFD8A8"
 ```
 
-原地覆盖已有 EPUB：
+执行后会得到类似下面的文件：
+
+```text
+半成品.epub
+半成品_pre_20260611144659.epub
+```
+
+其中 `半成品.epub` 是修改后的最新版，`半成品_pre_20260611144659.epub` 是修改前的历史版本。
+
+如果你明确想另存为别的文件名，可以使用 `--output`：
 
 ```powershell
-python .\txt_to_epub.py .\半成品.epub --in-place --dialogue-color "#FFD8A8"
+python .\txt_to_epub.py .\半成品.epub --output .\另存版本.epub --dialogue-color "#FFD8A8"
 ```
 
 更新已有 EPUB 的封面：
@@ -97,8 +107,8 @@ python .\txt_to_epub.py .\半成品.epub --chapter-image .\chapter.png
 
 | 内容 | 更新方式 |
 | --- | --- |
-| CSS 样式 | 追加脚本管理的章节图和对白颜色样式 |
-| 章节 XHTML | 增加或替换章节图，并给对白加颜色 |
+| CSS 样式 | 追加脚本管理的章节图、对白颜色和指定文案样式 |
+| 章节 XHTML | 增加或替换章节图，并给对白和指定文案加样式 |
 | 封面图片 | 如果 EPUB 已有封面资源，则替换封面图片 |
 | 章节图片 | 按全书、按卷或按章节规则写入图片资源 |
 | 元数据 | 按需修改书名、作者、语言 |
@@ -116,20 +126,24 @@ python .\txt_to_epub.py .\半成品.epub --chapter-image .\chapter.png
 | 每章章节图 | `--chapter-image-dir` | `--chapter-image-dir .\chapter_images` |
 | 章节图尺寸 | `--chapter-image-size` | `--chapter-image-size 90vw` |
 | 对白颜色 | `--dialogue-color` | `--dialogue-color "#FFD8A8"` |
+| 指定文案样式 | `--mark-text` | `--mark-text "主角名|#FFD166|bold"` |
+| 清空指定文案样式 | `--clear-mark-text` | `--clear-mark-text` |
 
 这些修改项可以单独执行，也可以组合执行。
 
-在更新已有 EPUB 时，脚本会保留上一次由本脚本写入的章节图尺寸和对白颜色；本次命令只会覆盖你显式传入的样式参数。
+在更新已有 EPUB 时，脚本会保留上一次由本脚本写入的章节图尺寸、对白颜色和指定文案样式；本次命令只会覆盖你显式传入的样式参数。
 
 配置项互不干扰原则：
 
 | 本次只修改 | 会保留 |
 | --- | --- |
-| `--chapter-image-size` | 已设置的 `--dialogue-color`、封面、元数据、章节图 |
-| `--dialogue-color` | 已设置的 `--chapter-image-size`、封面、元数据、章节图 |
-| `--chapter-image` / `--chapter-image-dir` / `--volume-image-dir` | 已设置的章节图尺寸、对白颜色、封面、元数据 |
-| `--cover` | 已设置的章节图、章节图尺寸、对白颜色、元数据 |
-| `--title` / `--author` / `--language` | 已设置的封面、章节图、样式配置 |
+| `--chapter-image-size` | 已设置的 `--dialogue-color`、指定文案样式、封面、元数据、章节图 |
+| `--dialogue-color` | 已设置的 `--chapter-image-size`、指定文案样式、封面、元数据、章节图 |
+| `--mark-text` | 已设置的 `--chapter-image-size`、`--dialogue-color`、封面、元数据、章节图 |
+| `--clear-mark-text` | 已设置的 `--chapter-image-size`、`--dialogue-color`、封面、元数据、章节图 |
+| `--chapter-image` / `--chapter-image-dir` / `--volume-image-dir` | 已设置的章节图尺寸、对白颜色、指定文案样式、封面、元数据 |
+| `--cover` | 已设置的章节图、章节图尺寸、对白颜色、指定文案样式、元数据 |
+| `--title` / `--author` / `--language` | 已设置的封面、章节图、样式配置、指定文案样式 |
 
 如果封面图片格式变化，例如从 `png` 换成 `jpg` 或 `gif`，脚本会同步更新 OPF 里的 `href` 和 `media-type`，避免文件扩展名和实际图片格式不一致。
 
@@ -192,6 +206,89 @@ python .\txt_to_epub.py .\半成品.epub --chapter-image-size 320px
 python .\txt_to_epub.py .\你的小说.txt --dialogue-color "#FFD8A8"
 ```
 
+## 指定文案样式规则
+
+如果你想给主角名、门派名、特殊称号等固定文案单独设置颜色或加粗，可以使用 `--mark-text`。
+
+基本格式：
+
+```text
+--mark-text "文案|颜色|字重"
+```
+
+字段说明：
+
+| 字段 | 是否必填 | 作用 | 示例 |
+| --- | --- | --- | --- |
+| `文案` | 必填 | 要全局匹配的文字 | `主角名` |
+| `颜色` | 可选 | 设置文字颜色，留空表示不改颜色 | `#FFD166` |
+| `字重` | 可选 | `bold` 表示加粗，`normal` 表示不加粗 | `bold` |
+
+给一个文案加粗并改色：
+
+```powershell
+python .\txt_to_epub.py .\你的小说.txt --mark-text "主角名|#FFD166|bold"
+```
+
+给多个文案设置不同样式：
+
+```powershell
+python .\txt_to_epub.py .\你的小说.txt `
+  --mark-text "主角名|#FFD166|bold" `
+  --mark-text "女主名|#FF8FAB|bold" `
+  --mark-text "门派名|#8BD3FF|normal"
+```
+
+只加粗、不改颜色：
+
+```powershell
+python .\txt_to_epub.py .\你的小说.txt --mark-text "主角名||bold"
+```
+
+只改颜色、不加粗：
+
+```powershell
+python .\txt_to_epub.py .\你的小说.txt --mark-text "主角名|#FFD166|normal"
+```
+
+修改已有 EPUB 的指定文案样式：
+
+```powershell
+python .\txt_to_epub.py .\半成品.epub --mark-text "主角名|#FFD166|bold"
+```
+
+注意：
+
+- `--mark-text` 可以重复传入多次，不限制只能 0 或 1 个
+- PowerShell 中 `|` 是特殊符号，所以整条规则必须用英文双引号包住
+- 如果在已有 EPUB 上重新传入 `--mark-text`，脚本默认会追加新文案规则；如果文案相同，则用本次样式覆盖旧样式
+- 如果要清空所有旧的指定文案样式，使用 `--clear-mark-text`
+- 如果要先清空再设置新规则，可以同时使用 `--clear-mark-text` 和新的 `--mark-text`
+
+追加一个新的指定文案样式，不影响已有文案：
+
+```powershell
+python .\txt_to_epub.py .\半成品.epub --mark-text "女主名|#FF8FAB|bold"
+```
+
+覆盖同一个文案的样式：
+
+```powershell
+python .\txt_to_epub.py .\半成品.epub --mark-text "主角名|#8BD3FF|normal"
+```
+
+清空所有指定文案样式：
+
+```powershell
+python .\txt_to_epub.py .\半成品.epub --clear-mark-text
+```
+
+清空旧规则后只保留本次规则：
+
+```powershell
+python .\txt_to_epub.py .\半成品.epub --clear-mark-text --mark-text "主角名|#FFD166|bold"
+```
+
 ## 常用场景
 
 只转换文字：
@@ -242,6 +339,12 @@ python .\txt_to_epub.py .\你的小说.txt --chapter-image .\chapter.png --dialo
 python .\txt_to_epub.py .\你的小说.txt --chapter-image .\chapter.png --chapter-image-size 90vw
 ```
 
+同时设置指定文案样式：
+
+```powershell
+python .\txt_to_epub.py .\你的小说.txt --mark-text "主角名|#FFD166|bold" --mark-text "女主名|#FF8FAB|bold"
+```
+
 ## 卷图命名规则
 
 `--volume-image-dir` 支持两种匹配方式：
@@ -281,7 +384,7 @@ python .\txt_to_epub.py .\你的小说.txt --chapter-image .\chapter.png --chapt
 | 关键字 | 类型 | 作用 | 示例 |
 | --- | --- | --- | --- |
 | `input` | 必填参数 | 要转换的源 `txt` 文件路径 | `.\小说.txt` |
-| `-o` / `--output` | 可选参数 | 指定输出 `epub` 路径 | `-o .\小说.epub` |
+| `-o` / `--output` | 可选参数 | 指定输出 `epub` 路径；修改已有 EPUB 时使用它会另存为指定文件 | `-o .\小说.epub` |
 | `--title` | 可选参数 | 设置书名 | `--title "凡人修仙传"` |
 | `--author` | 可选参数 | 设置作者名 | `--author "忘语"` |
 | `--language` | 可选参数 | 设置语言元数据 | `--language zh-CN` |
@@ -292,11 +395,13 @@ python .\txt_to_epub.py .\你的小说.txt --chapter-image .\chapter.png --chapt
 | `--chapter-image-size` | 可选参数 | 设置章节图显示尺寸，默认 `35.1em` | `--chapter-image-size 90vw` |
 | `--volume-image-dir` | 可选参数 | 每卷共用一张章节图 | `--volume-image-dir .\volume_images` |
 | `--dialogue-color` | 可选参数 | 设置对白高亮颜色，默认 `#F4E8D1` | `--dialogue-color "#FFD8A8"` |
+| `--mark-text` | 可选参数，可重复 | 给指定文案设置颜色和加粗 | `--mark-text "主角名|#FFD166|bold"` |
+| `--clear-mark-text` | 可选参数 | 清空已有指定文案样式；可和 `--mark-text` 组合使用 | `--clear-mark-text` |
 | `--chapter-pattern` | 可选参数 | 自定义章节标题识别正则 | `--chapter-pattern "^第\\d+章"` |
 | `--volume-pattern` | 可选参数 | 自定义卷标题识别正则 | `--volume-pattern "^第\\d+卷"` |
 | `--max-title-length` | 可选参数 | 限制章节/卷标题候选的最大长度，避免误判 | `--max-title-length 80` |
 | `--no-split` | 可选参数 | 不按章节拆分，整本书作为单章输出 | `--no-split` |
-| `--in-place` | 可选参数 | 输入为 `.epub` 时原地覆盖修改 | `--in-place` |
+| `--in-place` | 可选参数 | 兼容旧命令；输入为 `.epub` 且不写 `--output` 时默认已按原文件名更新并自动备份 | `--in-place` |
 
 ## 编码建议
 
@@ -318,7 +423,8 @@ python .\txt_to_epub.py .\你的小说.txt --encoding gb18030
 ## 输出规则
 
 - 如果不写 `--output`，默认会在源文件旁边生成同名 `.epub`
-- 如果输入是 `.epub` 且不写 `--output`，默认生成 `原文件名_updated.epub`
+- 如果输入是 `.epub` 且不写 `--output`，默认把原文件改名为 `原文件名_pre_年月日时分秒.epub`，再把最新版写回原文件名
+- 如果输入是 `.epub` 且写了 `--output`，脚本会另存为你指定的输出路径，不会改动原 EPUB
 - 如果不写 `--title`，默认使用源文件文件名作为书名
 - 如果不写 `--author`，默认作者为 `Unknown`
 - 如果不写 `--chapter-image-size`，默认章节图尺寸为 `35.1em`
@@ -337,7 +443,9 @@ python .\txt_to_epub.py .\你的小说.txt --encoding gb18030
 | 章节图尺寸不合适 | 默认尺寸不符合阅读器显示效果 | 使用 `--chapter-image-size 90vw` 或 `--chapter-image-size 320px` |
 | 对白没变色 | 文本没有使用常见引号包住对白 | 尽量使用 `“”`、`""`、`「」`、`『』`、`‘’` |
 | 对白颜色不生效 | 颜色值格式不合法 | 使用 `#F4E8D1`、`#FFD8A8`、`floralwhite` 或 `rgb(255,216,168)` |
-| 修改 EPUB 后找不到输出文件 | 输入 `.epub` 时默认不是覆盖原文件 | 查看同目录下的 `原文件名_updated.epub`，或使用 `--in-place` |
+| 指定文案没有变色或加粗 | `--mark-text` 格式不正确，或 PowerShell 没有用引号包住 `|` | 使用 `--mark-text "主角名|#FFD166|bold"` |
+| 想删除旧的指定文案样式 | `--mark-text` 默认是追加，不会删除旧规则 | 使用 `--clear-mark-text` |
+| 修改 EPUB 后看到一个 `_pre_时间戳.epub` 文件 | 这是脚本自动保存的修改前历史版本 | 继续使用原文件名的 `.epub`，它就是最新版 |
 | 整本只生成一章 | 文本里没有被识别成章节的标题 | 检查原始章节标题，或自定义 `--chapter-pattern` |
 
 ## 一个完整示例
@@ -350,5 +458,6 @@ python .\txt_to_epub.py .\我的小说.txt `
   --chapter-image .\chapter.png `
   --chapter-image-size 90vw `
   --dialogue-color "#F4E8D1" `
+  --mark-text "主角名|#FFD166|bold" `
   --output .\我的小说.epub
 ```
