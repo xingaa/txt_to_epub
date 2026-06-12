@@ -1,8 +1,9 @@
 # TXT 转 EPUB 使用说明
 
-这个目录里有两个文件：
+这个目录里有这些主要文件：
 
 - `txt_to_epub.py`：把 `txt` 小说转换成 `epub` 的主脚本
+- `role_tools.py`：辅助扫描 `txt` 或 `epub` 小说，提取候选角色名并生成 `roles.json` 模板
 - `README.md`：当前说明文档
 
 ## 功能概览
@@ -21,6 +22,7 @@
 - 支持“每章单独一张章节图”
 - 自动高亮带引号的对白文本
 - 给指定文案单独设置字体颜色和加粗
+- 根据角色配置给角色名和明确说话人的对白上色
 
 ## 目录建议
 
@@ -29,8 +31,11 @@
 ```text
 txt_to_epub/
   txt_to_epub.py
+  role_tools.py
   README.md
   你的小说.txt
+  roles_candidates.csv
+  roles.json
   cover.jpg
   chapter.png
   volume_images/
@@ -289,6 +294,113 @@ python .\txt_to_epub.py .\半成品.epub --clear-mark-text
 python .\txt_to_epub.py .\半成品.epub --clear-mark-text --mark-text "主角名|#FFD166|bold"
 ```
 
+## 角色候选筛选与角色上色
+
+角色候选筛选由 `role_tools.py` 负责，真正上色仍然由 `txt_to_epub.py` 负责。
+
+第一步，扫描小说并生成候选角色表和角色配置模板。输入可以是 `.txt`，也可以是 `.epub`：
+
+筛选时会自动排除明显的“角色名 + 动作/虚词”伪候选，例如已经识别出 `飞星` 后，会尽量过滤掉 `飞星想`、`飞星拱手`、`飞星也` 这类结果。
+
+```powershell
+python .\role_tools.py .\你的小说.txt --candidates .\roles_candidates.csv --config .\roles.json
+```
+
+扫描已有 EPUB：
+
+```powershell
+python .\role_tools.py .\半成品.epub --candidates .\roles_candidates.csv --config .\roles.json
+```
+
+输出文件：
+
+| 文件 | 作用 |
+| --- | --- |
+| `roles_candidates.csv` | 候选角色名表，默认只写入当前排序前 `100` 条，包含出现次数、对白线索、称谓线索、取名线索、关系线索、出现章节数和示例 |
+| `roles.json` | 角色配置模板，给 `txt_to_epub.py --role-config` 使用 |
+
+第二步，打开 `roles_candidates.csv` 检查候选名单，然后编辑 `roles.json`。
+
+`roles_candidates.csv` 列说明：
+
+| 列 | 作用 |
+| --- | --- |
+| `角色名` | 自动提取出的候选名字 |
+| `出现次数` | 这个名字在全文出现了多少次 |
+| `对白线索次数` | 出现在 `某某道：“...”`、`“...”某某问道` 这类明确说话结构中的次数 |
+| `称谓线索次数` | 出现在 `某某真人`、`某某仙子`、`某某师姐` 等称谓结构中的次数 |
+| `取名线索次数` | 出现在 `名叫某某`、`唤作某某`、`暂且叫某某` 等取名结构中的次数 |
+| `关系线索次数` | 出现在 `某某与某某`、`某某和某某` 这类关系结构中的次数 |
+| `出现章节数` | 出现过多少个章节 |
+| `评分` | 综合排序分数，越高越像重要角色 |
+| `示例` | 一段原文片段，方便判断是不是误判 |
+
+`roles.json` 示例：
+
+```json
+{
+  "roles": [
+    {
+      "id": "feixing",
+      "names": ["飞星", "青衣少年"],
+      "color": "#FFD166",
+      "bold": false,
+      "dialogue": true
+    },
+    {
+      "id": "yushuang",
+      "names": ["玉霜"],
+      "color": "#8BD3FF",
+      "bold": false,
+      "dialogue": true
+    }
+  ]
+}
+```
+
+字段说明：
+
+| 字段 | 作用 |
+| --- | --- |
+| `id` | 角色标识，方便自己识别 |
+| `names` | 角色名和别名，命中文案都会使用同一角色颜色 |
+| `color` | 角色名颜色，同时也是该角色明确对白的颜色 |
+| `bold` | 角色名是否加粗，默认 `false`；设为 `true` 才会加粗 |
+| `dialogue` | 是否给明确属于该角色的对白上色，默认 `true`；设为 `false` 时只给角色名上色，不给该角色对白单独上色 |
+
+第三步，转换 TXT 时使用角色配置：
+
+```powershell
+python .\txt_to_epub.py .\你的小说.txt --role-config .\roles.json
+```
+
+修改已有 EPUB 时使用角色配置：
+
+```powershell
+python .\txt_to_epub.py .\半成品.epub --role-config .\roles.json
+```
+
+明确说话人的对白会上角色色，例如：
+
+- `飞星道：“我回来了。”`
+- `玉霜轻声道：“你终于回来了。”`
+- `“路上还顺利吗？”玉霜问道。`
+- `飞星看向玉霜，笑道：“还算顺利。”`
+
+没有明确说话人的对白不会强行归属角色，仍使用默认对白颜色，避免误判。
+
+`role_tools.py` 关键字说明：
+
+| 关键字 | 类型 | 作用 | 示例 |
+| --- | --- | --- | --- |
+| `input` | 必填参数 | 要扫描的小说文件，支持 `.txt` 和 `.epub` | `.\小说.txt` 或 `.\半成品.epub` |
+| `--encoding` | 可选参数 | 手动指定文本编码 | `--encoding gb18030` |
+| `--candidates` | 可选参数 | 指定候选角色 CSV 输出路径 | `--candidates .\roles_candidates.csv` |
+| `--config` | 可选参数 | 指定角色配置模板输出路径 | `--config .\roles.json` |
+| `--candidate-limit` | 可选参数 | 限制写入 `roles_candidates.csv` 的候选数量，默认 `100`；设为 `0` 表示全部写入 | `--candidate-limit 60` |
+| `--limit` | 可选参数 | 限制写入 `roles.json` 的候选数量，默认 `80` | `--limit 60` |
+| `--min-count` | 可选参数 | 候选名最低出现次数，默认 `3` | `--min-count 5` |
+
 ## 常用场景
 
 只转换文字：
@@ -345,6 +457,12 @@ python .\txt_to_epub.py .\你的小说.txt --chapter-image .\chapter.png --chapt
 python .\txt_to_epub.py .\你的小说.txt --mark-text "主角名|#FFD166|bold" --mark-text "女主名|#FF8FAB|bold"
 ```
 
+使用角色配置给角色名和明确对白上色：
+
+```powershell
+python .\txt_to_epub.py .\你的小说.txt --role-config .\roles.json
+```
+
 ## 卷图命名规则
 
 `--volume-image-dir` 支持两种匹配方式：
@@ -397,6 +515,7 @@ python .\txt_to_epub.py .\你的小说.txt --mark-text "主角名|#FFD166|bold" 
 | `--dialogue-color` | 可选参数 | 设置对白高亮颜色，默认 `#F4E8D1` | `--dialogue-color "#FFD8A8"` |
 | `--mark-text` | 可选参数，可重复 | 给指定文案设置颜色和加粗 | `--mark-text "主角名|#FFD166|bold"` |
 | `--clear-mark-text` | 可选参数 | 清空已有指定文案样式；可和 `--mark-text` 组合使用 | `--clear-mark-text` |
+| `--role-config` | 可选参数 | 读取角色配置，给角色名和明确说话人的对白上色 | `--role-config .\roles.json` |
 | `--chapter-pattern` | 可选参数 | 自定义章节标题识别正则 | `--chapter-pattern "^第\\d+章"` |
 | `--volume-pattern` | 可选参数 | 自定义卷标题识别正则 | `--volume-pattern "^第\\d+卷"` |
 | `--max-title-length` | 可选参数 | 限制章节/卷标题候选的最大长度，避免误判 | `--max-title-length 80` |
@@ -445,6 +564,8 @@ python .\txt_to_epub.py .\你的小说.txt --encoding gb18030
 | 对白颜色不生效 | 颜色值格式不合法 | 使用 `#F4E8D1`、`#FFD8A8`、`floralwhite` 或 `rgb(255,216,168)` |
 | 指定文案没有变色或加粗 | `--mark-text` 格式不正确，或 PowerShell 没有用引号包住 `|` | 使用 `--mark-text "主角名|#FFD166|bold"` |
 | 想删除旧的指定文案样式 | `--mark-text` 默认是追加，不会删除旧规则 | 使用 `--clear-mark-text` |
+| 角色候选里有误判 | 自动筛选只是候选，不等于最终名单 | 编辑 `roles_candidates.csv` 和 `roles.json`，删除误判角色 |
+| 角色对白没有上色 | 这句对白没有明确说话人，或角色名不在 `roles.json` | 补充角色别名，或接受默认对白色 |
 | 修改 EPUB 后看到一个 `_pre_时间戳.epub` 文件 | 这是脚本自动保存的修改前历史版本 | 继续使用原文件名的 `.epub`，它就是最新版 |
 | 整本只生成一章 | 文本里没有被识别成章节的标题 | 检查原始章节标题，或自定义 `--chapter-pattern` |
 
@@ -459,5 +580,6 @@ python .\txt_to_epub.py .\我的小说.txt `
   --chapter-image-size 90vw `
   --dialogue-color "#F4E8D1" `
   --mark-text "主角名|#FFD166|bold" `
+  --role-config .\roles.json `
   --output .\我的小说.epub
 ```

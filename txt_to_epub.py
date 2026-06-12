@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import posixpath
 import re
 import sys
@@ -93,6 +94,17 @@ class TextMarkRule:
     css_class: str
 
 
+@dataclass
+class RoleRule:
+    role_id: str
+    names: list[str]
+    color: str
+    bold: bool
+    dialogue: bool
+    name_class: str
+    dialogue_class: str
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Convert a plain text novel into an EPUB file, or update an existing EPUB."
@@ -174,6 +186,13 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Clear existing --mark-text rules when updating an EPUB. "
             "If used with --mark-text, old rules are cleared before the new ones are applied."
+        ),
+    )
+    parser.add_argument(
+        "--role-config",
+        help=(
+            "JSON role config generated or edited from role_tools.py. "
+            "It highlights role names and colors clearly attributed dialogue."
         ),
     )
     parser.add_argument(
@@ -435,6 +454,189 @@ def validate_css_size(size: str) -> str:
     return candidate
 
 
+def parse_bool_value(value: object, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return bool(value)
+    candidate = str(value).strip().lower()
+    if candidate in {"true", "yes", "y", "1", "on", "是", "加粗"}:
+        return True
+    if candidate in {"false", "no", "n", "0", "off", "否", "不加粗"}:
+        return False
+    return default
+
+
+def sanitize_css_identifier(value: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", value.strip())
+    cleaned = cleaned.strip("-_")
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = fallback
+    return cleaned
+
+
+def load_role_config(config_path: Path | None) -> list[RoleRule] | None:
+    if config_path is None:
+        return None
+    if not config_path.exists():
+        raise FileNotFoundError(f"Role config not found: {config_path}")
+
+    data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    raw_roles = data.get("roles", data) if isinstance(data, dict) else data
+    if not isinstance(raw_roles, list):
+        raise ValueError("Role config must be a JSON object with a roles list, or a roles list.")
+
+    roles: list[RoleRule] = []
+    seen_names: set[str] = set()
+    for index, item in enumerate(raw_roles, start=1):
+        if not isinstance(item, dict):
+            continue
+        if parse_bool_value(item.get("enabled"), True) is False:
+            continue
+
+        raw_names = item.get("names") or item.get("aliases") or item.get("name")
+        if isinstance(raw_names, str):
+            names = [raw_names]
+        elif isinstance(raw_names, list):
+            names = [str(name).strip() for name in raw_names if str(name).strip()]
+        else:
+            names = []
+        names = [name for name in dict.fromkeys(names) if name not in seen_names]
+        if not names:
+            continue
+        seen_names.update(names)
+
+        raw_color = item.get("color") or item.get("name_color") or item.get("dialogue_color")
+        if not raw_color:
+            raise ValueError(f"Role config item {index} is missing color.")
+        color = validate_color_value(str(raw_color))
+        role_id = sanitize_css_identifier(str(item.get("id") or names[0]), f"role-{index:03d}")
+        roles.append(
+            RoleRule(
+                role_id=role_id,
+                names=names,
+                color=color,
+                bold=parse_bool_value(item.get("bold"), False),
+                dialogue=parse_bool_value(item.get("dialogue"), True),
+                name_class=f"role-name-{index:03d}",
+                dialogue_class=f"role-dialogue-{index:03d}",
+            )
+        )
+    return roles
+
+
+def build_role_css(role_rules: list[RoleRule]) -> str:
+    rules: list[str] = []
+    for rule in role_rules:
+        name_declarations = [f"  color: {rule.color};"]
+        if rule.bold:
+            name_declarations.append("  font-weight: 700;")
+        rules.append(
+            f".{rule.name_class} {{\n{chr(10).join(name_declarations)}\n}}"
+        )
+        if rule.dialogue:
+            rules.append(
+                f".{rule.dialogue_class} {{\n  color: {rule.color};\n}}"
+            )
+    return "\n\n".join(rules)
+
+
+def remove_role_css_rules(css: str) -> str:
+    return re.sub(
+        r"\.(?:role-name|role-dialogue)-[A-Za-z0-9_-]+\s*\{[^}]*\}\s*",
+        "",
+        css,
+        flags=re.DOTALL,
+    ).strip()
+
+
+def role_name_target_pattern(role_rules: list[RoleRule]) -> re.Pattern[str] | None:
+    names = [escape_text(name) for rule in role_rules for name in rule.names]
+    names = sorted(set(names), key=len, reverse=True)
+    if not names:
+        return None
+    return re.compile("|".join(re.escape(name) for name in names))
+
+
+def role_name_lookup(role_rules: list[RoleRule]) -> dict[str, RoleRule]:
+    lookup: dict[str, RoleRule] = {}
+    for rule in role_rules:
+        for name in rule.names:
+            lookup[escape_text(name)] = rule
+    return lookup
+
+
+def apply_role_names_to_html_text_nodes(fragment: str, role_rules: list[RoleRule]) -> str:
+    if not role_rules:
+        return fragment
+    lookup = role_name_lookup(role_rules)
+    pattern = role_name_target_pattern(role_rules)
+    if not pattern:
+        return fragment
+
+    parts = re.split(r"(<[^>]+>)", fragment)
+    marked: list[str] = []
+    for part in parts:
+        if not part or part.startswith("<"):
+            marked.append(part)
+            continue
+
+        def replace_text(match: re.Match[str]) -> str:
+            rule = lookup[match.group(0)]
+            return f'<span class="role-name {rule.name_class}">{match.group(0)}</span>'
+
+        marked.append(pattern.sub(replace_text, part))
+    return "".join(marked)
+
+
+SPEECH_VERBS = (
+    "说道|说|道|问道|问|答道|答|笑道|冷笑道|轻声道|低声道|柔声道|沉声道|"
+    "喝道|喊道|叫道|怒道|骂道|叹道|喃喃道|开口道|开口|回应道|回道"
+)
+QUOTE_BOUNDARY_CHARS = "“”\"「」『』‘’\n"
+
+
+def find_dialogue_speaker_role(
+    paragraph: str,
+    quote_start: int,
+    quote_end: int,
+    role_rules: list[RoleRule] | None,
+) -> RoleRule | None:
+    if not role_rules:
+        return None
+    candidates = sorted(
+        ((name, rule) for rule in role_rules for name in rule.names if rule.dialogue),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+    before = paragraph[max(0, quote_start - 48):quote_start]
+    after = paragraph[quote_end:quote_end + 48]
+    gap = rf"[^{re.escape(QUOTE_BOUNDARY_CHARS)}]{{0,18}}"
+
+    before_segment = re.split(r"[。！？!?；;\n]", before)[-1].strip(" ：:，,")
+    if re.search(rf"(?:{SPEECH_VERBS})[：:，,\s]*$", before_segment):
+        comma_tail = re.split(r"[，,]", before_segment)[-1]
+        for name, rule in candidates:
+            if re.search(rf"{re.escape(name)}{gap}(?:{SPEECH_VERBS})[：:，,\s]*$", comma_tail):
+                return rule
+
+        occurrences: list[tuple[int, int, RoleRule]] = []
+        for name, rule in candidates:
+            index = before_segment.find(name)
+            if index >= 0:
+                occurrences.append((index, -len(name), rule))
+        if occurrences:
+            return sorted(occurrences)[0][2]
+
+    for name, rule in candidates:
+        name_pattern = re.escape(name)
+        if re.match(rf"^[。！？!?，,\s]*{name_pattern}{gap}(?:{SPEECH_VERBS})", after):
+            return rule
+    return None
+
+
 def parse_text_mark_bold(value: str) -> bool:
     candidate = value.strip().lower()
     if candidate in {"bold", "true", "yes", "y", "1", "加粗"}:
@@ -553,29 +755,42 @@ def apply_text_marks_to_html_text_nodes(fragment: str, text_mark_rules: list[Tex
     return "".join(marked)
 
 
-def highlight_dialogue_text(paragraph: str, text_mark_rules: list[TextMarkRule] | None = None) -> str:
+def highlight_dialogue_text(
+    paragraph: str,
+    text_mark_rules: list[TextMarkRule] | None = None,
+    role_rules: list[RoleRule] | None = None,
+    apply_role_names: bool = True,
+) -> str:
     parts: list[str] = []
     last_index = 0
     for match in DIALOGUE_PATTERN.finditer(paragraph):
         start, end = match.span()
         parts.append(escape_text(paragraph[last_index:start]))
-        parts.append(f'<span class="dialogue-text">{escape_text(match.group(0))}</span>')
+        speaker_role = find_dialogue_speaker_role(paragraph, start, end, role_rules)
+        if speaker_role:
+            span_class = f"role-dialogue {speaker_role.dialogue_class}"
+        else:
+            span_class = "dialogue-text"
+        parts.append(f'<span class="{span_class}">{escape_text(match.group(0))}</span>')
         last_index = end
     parts.append(escape_text(paragraph[last_index:]))
     highlighted = "".join(parts)
     if text_mark_rules:
         highlighted = apply_text_marks_to_html_text_nodes(highlighted, text_mark_rules)
+    if apply_role_names and role_rules:
+        highlighted = apply_role_names_to_html_text_nodes(highlighted, role_rules)
     return highlighted
 
 
 def paragraphs_to_html(
     paragraphs: list[str],
     text_mark_rules: list[TextMarkRule] | None = None,
+    role_rules: list[RoleRule] | None = None,
 ) -> str:
     if not paragraphs:
         return "<p></p>"
     return "\n".join(
-        f"<p>{highlight_dialogue_text(paragraph, text_mark_rules)}</p>"
+        f"<p>{highlight_dialogue_text(paragraph, text_mark_rules, role_rules)}</p>"
         for paragraph in paragraphs
     )
 
@@ -584,9 +799,10 @@ def build_chapter_xhtml(
     chapter: Chapter,
     language: str,
     text_mark_rules: list[TextMarkRule] | None = None,
+    role_rules: list[RoleRule] | None = None,
 ) -> str:
     title = xml_escape(chapter.title)
-    body = paragraphs_to_html(chapter.paragraphs, text_mark_rules)
+    body = paragraphs_to_html(chapter.paragraphs, text_mark_rules, role_rules)
     chapter_image = ""
     if chapter.image_href:
         chapter_image = (
@@ -829,10 +1045,14 @@ def build_css(
     dialogue_color: str,
     chapter_image_size: str,
     text_mark_rules: list[TextMarkRule] | None = None,
+    role_rules: list[RoleRule] | None = None,
 ) -> str:
     text_mark_css = build_text_mark_css(text_mark_rules or [])
     if text_mark_css:
         text_mark_css = f"\n\n{text_mark_css}"
+    role_css = build_role_css(role_rules or [])
+    if role_css:
+        role_css = f"\n\n{role_css}"
 
     return f"""body {{
   font-family: serif;
@@ -885,7 +1105,7 @@ p {{
 
 .dialogue-text {{
   color: {dialogue_color};
-}}{text_mark_css}
+}}{text_mark_css}{role_css}
 """
 
 
@@ -1312,6 +1532,7 @@ def build_update_css(
     include_chapter_image_styles: bool,
     chapter_image_size: str | None,
     text_mark_rules: list[TextMarkRule] | None,
+    role_rules: list[RoleRule] | None,
 ) -> str:
     rules: list[str] = []
     preserved_rules = extract_managed_css(existing_css)
@@ -1353,6 +1574,11 @@ def build_update_css(
         text_mark_css = build_text_mark_css(text_mark_rules)
         if text_mark_css:
             rules.append(f"{text_mark_css}\n")
+    if role_rules is not None:
+        preserved_rules = remove_role_css_rules(preserved_rules)
+        role_css = build_role_css(role_rules)
+        if role_css:
+            rules.append(f"{role_css}\n")
 
     if preserved_rules:
         rules.insert(0, preserved_rules)
@@ -1370,6 +1596,8 @@ def build_update_css(
     ).rstrip()
     if text_mark_rules is not None:
         cleaned = remove_text_mark_css_rules(cleaned).rstrip()
+    if role_rules is not None:
+        cleaned = remove_role_css_rules(cleaned).rstrip()
     return f"{cleaned}\n{managed_block}".lstrip()
 
 
@@ -1575,6 +1803,49 @@ def apply_text_marks_in_xhtml(xhtml: str, text_mark_rules: list[TextMarkRule]) -
     )
 
 
+def highlight_dialogue_html_text_nodes(fragment: str, role_rules: list[RoleRule]) -> str:
+    parts = re.split(r"(<[^>]+>)", fragment)
+    highlighted: list[str] = []
+    for part in parts:
+        if not part or part.startswith("<"):
+            highlighted.append(part)
+            continue
+        highlighted.append(
+            highlight_dialogue_text(
+                html.unescape(part),
+                text_mark_rules=None,
+                role_rules=role_rules,
+                apply_role_names=False,
+            )
+        )
+    return "".join(highlighted)
+
+
+def apply_roles_in_xhtml(
+    xhtml: str,
+    role_rules: list[RoleRule],
+    text_mark_rules: list[TextMarkRule] | None,
+) -> str:
+    generated_classes = {"role-name", "role-dialogue", "dialogue-text"}
+    if text_mark_rules is not None:
+        generated_classes.add("text-mark")
+
+    def replace_paragraph(match: re.Match[str]) -> str:
+        content = unwrap_generated_spans(match.group(2), generated_classes)
+        rendered = highlight_dialogue_html_text_nodes(content, role_rules)
+        if text_mark_rules is not None:
+            rendered = apply_text_marks_to_html_text_nodes(rendered, text_mark_rules)
+        rendered = apply_role_names_to_html_text_nodes(rendered, role_rules)
+        return f"{match.group(1)}{rendered}{match.group(3)}"
+
+    return re.sub(
+        r"(<p\b[^>]*>)(.*?)(</p>)",
+        replace_paragraph,
+        xhtml,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+
 def remove_existing_chapter_image(xhtml: str) -> str:
     return re.sub(
         r"\s*<div\s+class=[\"']chapter-image[\"'][\s\S]*?</div>\s*",
@@ -1694,6 +1965,7 @@ def update_existing_epub(
     dialogue_color: str | None,
     text_mark_rules: list[TextMarkRule] | None,
     clear_mark_text: bool,
+    role_rules: list[RoleRule] | None,
 ) -> tuple[int, int, bool, bool]:
     if cover_path:
         require_supported_image(cover_path, "cover image")
@@ -1714,13 +1986,15 @@ def update_existing_epub(
         images_dir = zip_join(package_path, "images")
         has_chapter_image_update = bool(chapter_image_dir or chapter_image_path or volume_image_dir)
         has_chapter_style_update = bool(has_chapter_image_update or chapter_image_size)
+        has_role_update = role_rules is not None
         has_text_mark_update = bool(text_mark_rules is not None or clear_mark_text)
         effective_text_mark_rules = text_mark_rules
         existing_css = ""
-        if should_read_css := bool(has_chapter_style_update or dialogue_color or has_text_mark_update):
+        should_load_text_marks = bool(has_text_mark_update or has_role_update)
+        if should_read_css := bool(has_chapter_style_update or dialogue_color or should_load_text_marks):
             if css_path in source.namelist():
                 existing_css = source.read(css_path).decode("utf-8", errors="replace")
-        if has_text_mark_update:
+        if should_load_text_marks:
             if clear_mark_text:
                 effective_text_mark_rules = text_mark_rules or []
             else:
@@ -1734,8 +2008,8 @@ def update_existing_epub(
                     text_mark_rules or [],
                 )
 
-        should_update_css = bool(has_chapter_style_update or dialogue_color or has_text_mark_update)
-        should_update_chapters = bool(has_chapter_image_update or dialogue_color or has_text_mark_update)
+        should_update_css = bool(has_chapter_style_update or dialogue_color or should_load_text_marks or has_role_update)
+        should_update_chapters = bool(has_chapter_image_update or dialogue_color or should_load_text_marks or has_role_update)
 
         replacements: dict[str, bytes] = {}
         new_manifest_items: list[tuple[str, str, str, str]] = []
@@ -1750,6 +2024,7 @@ def update_existing_epub(
                 has_chapter_style_update,
                 chapter_image_size,
                 effective_text_mark_rules,
+                role_rules,
             ).encode("utf-8")
             new_manifest_items.append(("txt-to-epub-css", zip_relpath(css_path, package_path), "text/css", ""))
 
@@ -1827,9 +2102,11 @@ def update_existing_epub(
                 updated = ensure_stylesheet_link(xhtml, chapter_ref.path, css_path)
                 if has_chapter_image_update:
                     updated = insert_chapter_image(updated, chapter_ref, chapter_image_hrefs.get(chapter_ref.path))
-                if dialogue_color:
+                if role_rules is not None:
+                    updated = apply_roles_in_xhtml(updated, role_rules, effective_text_mark_rules)
+                elif dialogue_color:
                     updated = highlight_dialogue_in_xhtml(updated)
-                if effective_text_mark_rules is not None:
+                if role_rules is None and effective_text_mark_rules is not None:
                     updated = apply_text_marks_in_xhtml(updated, effective_text_mark_rules)
                 replacements[chapter_ref.path] = updated.encode("utf-8")
                 changed_chapter_count += 1
@@ -1900,6 +2177,7 @@ def write_epub(
     dialogue_color: str,
     chapter_image_size: str,
     text_mark_rules: list[TextMarkRule] | None,
+    role_rules: list[RoleRule] | None,
 ) -> None:
     book_id = str(uuid.uuid4())
     modified = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1932,7 +2210,7 @@ def write_epub(
         )
         epub.writestr(
             "OEBPS/styles/book.css",
-            build_css(dialogue_color, chapter_image_size, text_mark_rules),
+            build_css(dialogue_color, chapter_image_size, text_mark_rules, role_rules),
             compress_type=zipfile.ZIP_DEFLATED,
         )
         epub.writestr("OEBPS/nav.xhtml", nav_xhtml, compress_type=zipfile.ZIP_DEFLATED)
@@ -1967,7 +2245,7 @@ def write_epub(
         for chapter in chapters:
             epub.writestr(
                 f"OEBPS/text/{chapter.file_name}",
-                build_chapter_xhtml(chapter, language, text_mark_rules),
+                build_chapter_xhtml(chapter, language, text_mark_rules, role_rules),
                 compress_type=zipfile.ZIP_DEFLATED,
             )
 
@@ -1999,6 +2277,8 @@ def main() -> int:
     dialogue_color = validate_color_value(args.dialogue_color) if args.dialogue_color else None
     chapter_image_size = validate_css_size(args.chapter_image_size) if args.chapter_image_size else None
     text_mark_rules = parse_text_mark_rules(args.mark_text)
+    role_config_path = Path(args.role_config).expanduser().resolve() if args.role_config else None
+    role_rules = load_role_config(role_config_path)
 
     if is_epub_input:
         output_path = Path(args.output).expanduser().resolve() if args.output else input_path
@@ -2022,6 +2302,7 @@ def main() -> int:
             dialogue_color=dialogue_color,
             text_mark_rules=text_mark_rules,
             clear_mark_text=args.clear_mark_text,
+            role_rules=role_rules,
         )
         backup_path: Path | None = None
         if update_original_file:
@@ -2079,6 +2360,7 @@ def main() -> int:
         dialogue_color=dialogue_color,
         chapter_image_size=chapter_image_size,
         text_mark_rules=text_mark_rules,
+        role_rules=role_rules,
     )
 
     print(f"Created: {output_path}")
