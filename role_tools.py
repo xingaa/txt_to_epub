@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import colorsys
 import csv
 import html
 import json
@@ -800,23 +801,43 @@ def role_id_from_name(name: str, index: int) -> str:
     return ascii_id or f"role_{index:03d}"
 
 
+def generated_role_color(index: int) -> str:
+    hue = ((index - 1) * 0.618033988749895) % 1.0
+    lightness = 0.64 if index % 2 else 0.56
+    saturation = 0.62 + (index % 3) * 0.06
+    red, green, blue = colorsys.hls_to_rgb(hue, lightness, saturation)
+    return f"#{round(red * 255):02X}{round(green * 255):02X}{round(blue * 255):02X}"
+
+
+def unique_role_color(index: int, used_colors: set[str]) -> str:
+    attempt = 0
+    while True:
+        if index <= len(COLOR_PALETTE) and attempt == 0:
+            color = COLOR_PALETTE[index - 1]
+        else:
+            color = generated_role_color(index + attempt * 997)
+        color_key = color.upper()
+        if color_key not in used_colors:
+            used_colors.add(color_key)
+            return color
+        attempt += 1
+
+
 def write_roles_config(path: Path, candidates: list[Candidate], limit: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     roles = []
+    used_colors: set[str] = set()
     for index, item in enumerate(candidates[:limit], start=1):
         roles.append(
             {
                 "id": role_id_from_name(item.name, index),
                 "names": [item.name],
-                "color": COLOR_PALETTE[(index - 1) % len(COLOR_PALETTE)],
+                "color": unique_role_color(index, used_colors),
                 "bold": False,
                 "dialogue": True,
             }
         )
-    config = {
-        "description": "Edit this file before using it with txt_to_epub.py --role-config roles.json.",
-        "roles": roles,
-    }
+    config = {"roles": roles}
     path.write_text(
         json.dumps(config, ensure_ascii=False, indent=2),
         encoding="utf-8",

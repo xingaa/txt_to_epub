@@ -203,7 +203,7 @@ python .\txt_to_epub.py .\半成品.epub --chapter-image-size 320px
 
 | 关键字 | 默认值 | 作用 |
 | --- | --- | --- |
-| `--dialogue-color` | `#F4E8D1` | 设置对白高亮颜色 |
+| `--dialogue-color` | `#08b94e` | 设置对白高亮颜色 |
 
 自定义对白颜色示例：
 
@@ -317,7 +317,7 @@ python .\role_tools.py .\半成品.epub --candidates .\roles_candidates.csv --co
 | 文件 | 作用 |
 | --- | --- |
 | `roles_candidates.csv` | 候选角色名表，默认只写入当前排序前 `100` 条，包含出现次数、对白线索、称谓线索、取名线索、关系线索、出现章节数和示例 |
-| `roles.json` | 角色配置模板，给 `txt_to_epub.py --role-config` 使用 |
+| `roles.json` | 角色配置模板，给 `txt_to_epub.py --role-config` 使用；默认只包含 `id`、`names`、`color`、`bold`、`dialogue` 五个角色字段，颜色不重复 |
 
 第二步，打开 `roles_candidates.csv` 检查候选名单，然后编辑 `roles.json`。
 
@@ -512,7 +512,7 @@ python .\txt_to_epub.py .\你的小说.txt --role-config .\roles.json
 | `--chapter-image` | 可选参数 | 所有章节共用一张章节图 | `--chapter-image .\chapter.png` |
 | `--chapter-image-size` | 可选参数 | 设置章节图显示尺寸，默认 `35.1em` | `--chapter-image-size 90vw` |
 | `--volume-image-dir` | 可选参数 | 每卷共用一张章节图 | `--volume-image-dir .\volume_images` |
-| `--dialogue-color` | 可选参数 | 设置对白高亮颜色，默认 `#F4E8D1` | `--dialogue-color "#FFD8A8"` |
+| `--dialogue-color` | 可选参数 | 设置对白高亮颜色，默认 `#08b94e` | `--dialogue-color "#FFD8A8"` |
 | `--mark-text` | 可选参数，可重复 | 给指定文案设置颜色和加粗 | `--mark-text "主角名|#FFD166|bold"` |
 | `--clear-mark-text` | 可选参数 | 清空已有指定文案样式；可和 `--mark-text` 组合使用 | `--clear-mark-text` |
 | `--role-config` | 可选参数 | 读取角色配置，给角色名和明确说话人的对白上色 | `--role-config .\roles.json` |
@@ -547,7 +547,7 @@ python .\txt_to_epub.py .\你的小说.txt --encoding gb18030
 - 如果不写 `--title`，默认使用源文件文件名作为书名
 - 如果不写 `--author`，默认作者为 `Unknown`
 - 如果不写 `--chapter-image-size`，默认章节图尺寸为 `35.1em`
-- 如果不写 `--dialogue-color`，默认对白颜色为 `#F4E8D1`
+- 如果不写 `--dialogue-color`，默认对白颜色为 `#08b94e`
 - 如果没有识别到章节，脚本会把全文作为一个章节输出
 
 ## 故障排查
@@ -561,7 +561,7 @@ python .\txt_to_epub.py .\你的小说.txt --encoding gb18030
 | 图片没显示 | 图片路径错误或格式不支持 | 检查文件路径和图片扩展名 |
 | 章节图尺寸不合适 | 默认尺寸不符合阅读器显示效果 | 使用 `--chapter-image-size 90vw` 或 `--chapter-image-size 320px` |
 | 对白没变色 | 文本没有使用常见引号包住对白 | 尽量使用 `“”`、`""`、`「」`、`『』`、`‘’` |
-| 对白颜色不生效 | 颜色值格式不合法 | 使用 `#F4E8D1`、`#FFD8A8`、`floralwhite` 或 `rgb(255,216,168)` |
+| 对白颜色不生效 | 颜色值格式不合法 | 使用 `#08b94e`、`#FFD8A8`、`floralwhite` 或 `rgb(255,216,168)` |
 | 指定文案没有变色或加粗 | `--mark-text` 格式不正确，或 PowerShell 没有用引号包住 `|` | 使用 `--mark-text "主角名|#FFD166|bold"` |
 | 想删除旧的指定文案样式 | `--mark-text` 默认是追加，不会删除旧规则 | 使用 `--clear-mark-text` |
 | 角色候选里有误判 | 自动筛选只是候选，不等于最终名单 | 编辑 `roles_candidates.csv` 和 `roles.json`，删除误判角色 |
@@ -578,7 +578,7 @@ python .\txt_to_epub.py .\我的小说.txt `
   --cover .\cover.jpg `
   --chapter-image .\chapter.png `
   --chapter-image-size 90vw `
-  --dialogue-color "#F4E8D1" `
+  --dialogue-color "#08b94e" `
   --mark-text "主角名|#FFD166|bold" `
   --role-config .\roles.json `
   --output .\我的小说.epub

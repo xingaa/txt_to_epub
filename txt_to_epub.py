@@ -51,7 +51,7 @@ IMAGE_MEDIA_TYPES = {
     ".gif": "image/gif",
 }
 
-DEFAULT_DIALOGUE_COLOR = "#F4E8D1"
+DEFAULT_DIALOGUE_COLOR = "#08b94e"
 DEFAULT_CHAPTER_IMAGE_SIZE = "35.1em"
 DIALOGUE_PATTERN = re.compile(r'“[^”\n]+”|"[^"\n]+"|「[^」\n]+」|『[^』\n]+』|‘[^’\n]+’')
 COLOR_VALUE_PATTERN = re.compile(
@@ -103,6 +103,12 @@ class RoleRule:
     dialogue: bool
     name_class: str
     dialogue_class: str
+
+
+@dataclass
+class RoleMatchContext:
+    name_trie: dict[str, object]
+    speaker_candidates: list[tuple[str, RoleRule]]
 
 
 def parse_args() -> argparse.Namespace:
@@ -442,7 +448,7 @@ def validate_color_value(color: str) -> str:
     candidate = color.strip()
     if not COLOR_VALUE_PATTERN.match(candidate):
         raise ValueError(
-            "Unsupported dialogue color format. Use values like #F4E8D1, #fff, rgb(255,0,0), or floralwhite."
+            "Unsupported dialogue color format. Use values like #08b94e, #fff, rgb(255,0,0), or floralwhite."
         )
     return candidate
 
@@ -568,12 +574,36 @@ def role_name_lookup(role_rules: list[RoleRule]) -> dict[str, RoleRule]:
     return lookup
 
 
-def apply_role_names_to_html_text_nodes(fragment: str, role_rules: list[RoleRule]) -> str:
+ROLE_TRIE_RULE_KEY = ""
+
+
+def role_name_trie(role_rules: list[RoleRule]) -> dict[str, object]:
+    trie: dict[str, object] = {}
+    for rule in role_rules:
+        for name in rule.names:
+            escaped_name = escape_text(name)
+            node = trie
+            for char in escaped_name:
+                node = node.setdefault(char, {})
+            node[ROLE_TRIE_RULE_KEY] = rule
+    return trie
+
+
+def build_role_match_context(role_rules: list[RoleRule] | None) -> RoleMatchContext | None:
     if not role_rules:
-        return fragment
-    lookup = role_name_lookup(role_rules)
-    pattern = role_name_target_pattern(role_rules)
-    if not pattern:
+        return None
+    return RoleMatchContext(
+        name_trie=role_name_trie(role_rules),
+        speaker_candidates=sorted(
+            ((name, rule) for rule in role_rules for name in rule.names if rule.dialogue),
+            key=lambda item: len(item[0]),
+            reverse=True,
+        ),
+    )
+
+
+def apply_role_names_to_html_text_nodes(fragment: str, role_context: RoleMatchContext | None) -> str:
+    if not role_context or not role_context.name_trie:
         return fragment
 
     parts = re.split(r"(<[^>]+>)", fragment)
@@ -582,13 +612,36 @@ def apply_role_names_to_html_text_nodes(fragment: str, role_rules: list[RoleRule
         if not part or part.startswith("<"):
             marked.append(part)
             continue
-
-        def replace_text(match: re.Match[str]) -> str:
-            rule = lookup[match.group(0)]
-            return f'<span class="role-name {rule.name_class}">{match.group(0)}</span>'
-
-        marked.append(pattern.sub(replace_text, part))
+        marked.append(replace_role_names_with_trie(part, role_context.name_trie))
     return "".join(marked)
+
+
+def replace_role_names_with_trie(text: str, trie: dict[str, object]) -> str:
+    result: list[str] = []
+    index = 0
+    while index < len(text):
+        node = trie
+        cursor = index
+        matched_rule: RoleRule | None = None
+        matched_end = index
+        while cursor < len(text):
+            next_node = node.get(text[cursor])
+            if not isinstance(next_node, dict):
+                break
+            node = next_node
+            cursor += 1
+            rule = node.get(ROLE_TRIE_RULE_KEY)
+            if isinstance(rule, RoleRule):
+                matched_rule = rule
+                matched_end = cursor
+        if matched_rule:
+            matched_text = text[index:matched_end]
+            result.append(f'<span class="role-name {matched_rule.name_class}">{matched_text}</span>')
+            index = matched_end
+        else:
+            result.append(text[index])
+            index += 1
+    return "".join(result)
 
 
 SPEECH_VERBS = (
@@ -602,15 +655,11 @@ def find_dialogue_speaker_role(
     paragraph: str,
     quote_start: int,
     quote_end: int,
-    role_rules: list[RoleRule] | None,
+    role_context: RoleMatchContext | None,
 ) -> RoleRule | None:
-    if not role_rules:
+    if not role_context:
         return None
-    candidates = sorted(
-        ((name, rule) for rule in role_rules for name in rule.names if rule.dialogue),
-        key=lambda item: len(item[0]),
-        reverse=True,
-    )
+    candidates = role_context.speaker_candidates
     before = paragraph[max(0, quote_start - 48):quote_start]
     after = paragraph[quote_end:quote_end + 48]
     gap = rf"[^{re.escape(QUOTE_BOUNDARY_CHARS)}]{{0,18}}"
@@ -619,7 +668,11 @@ def find_dialogue_speaker_role(
     if re.search(rf"(?:{SPEECH_VERBS})[：:，,\s]*$", before_segment):
         comma_tail = re.split(r"[，,]", before_segment)[-1]
         for name, rule in candidates:
-            if re.search(rf"{re.escape(name)}{gap}(?:{SPEECH_VERBS})[：:，,\s]*$", comma_tail):
+            name_index = comma_tail.find(name)
+            if name_index < 0:
+                continue
+            tail_after_name = comma_tail[name_index + len(name):]
+            if len(tail_after_name) <= 24 and re.search(rf"^{gap}(?:{SPEECH_VERBS})[：:，,\s]*$", tail_after_name):
                 return rule
 
         occurrences: list[tuple[int, int, RoleRule]] = []
@@ -630,9 +683,13 @@ def find_dialogue_speaker_role(
         if occurrences:
             return sorted(occurrences)[0][2]
 
+    after_segment = re.split(r"[。！？!?；;\n]", after, maxsplit=1)[0]
+    after_start = after_segment.lstrip("。！？!?，, \t")
     for name, rule in candidates:
-        name_pattern = re.escape(name)
-        if re.match(rf"^[。！？!?，,\s]*{name_pattern}{gap}(?:{SPEECH_VERBS})", after):
+        if not after_start.startswith(name):
+            continue
+        tail_after_name = after_start[len(name):]
+        if len(tail_after_name) <= 24 and re.match(rf"^{gap}(?:{SPEECH_VERBS})", tail_after_name):
             return rule
     return None
 
@@ -758,7 +815,7 @@ def apply_text_marks_to_html_text_nodes(fragment: str, text_mark_rules: list[Tex
 def highlight_dialogue_text(
     paragraph: str,
     text_mark_rules: list[TextMarkRule] | None = None,
-    role_rules: list[RoleRule] | None = None,
+    role_context: RoleMatchContext | None = None,
     apply_role_names: bool = True,
 ) -> str:
     parts: list[str] = []
@@ -766,7 +823,7 @@ def highlight_dialogue_text(
     for match in DIALOGUE_PATTERN.finditer(paragraph):
         start, end = match.span()
         parts.append(escape_text(paragraph[last_index:start]))
-        speaker_role = find_dialogue_speaker_role(paragraph, start, end, role_rules)
+        speaker_role = find_dialogue_speaker_role(paragraph, start, end, role_context)
         if speaker_role:
             span_class = f"role-dialogue {speaker_role.dialogue_class}"
         else:
@@ -777,8 +834,8 @@ def highlight_dialogue_text(
     highlighted = "".join(parts)
     if text_mark_rules:
         highlighted = apply_text_marks_to_html_text_nodes(highlighted, text_mark_rules)
-    if apply_role_names and role_rules:
-        highlighted = apply_role_names_to_html_text_nodes(highlighted, role_rules)
+    if apply_role_names and role_context:
+        highlighted = apply_role_names_to_html_text_nodes(highlighted, role_context)
     return highlighted
 
 
@@ -789,8 +846,9 @@ def paragraphs_to_html(
 ) -> str:
     if not paragraphs:
         return "<p></p>"
+    role_context = build_role_match_context(role_rules)
     return "\n".join(
-        f"<p>{highlight_dialogue_text(paragraph, text_mark_rules, role_rules)}</p>"
+        f"<p>{highlight_dialogue_text(paragraph, text_mark_rules, role_context)}</p>"
         for paragraph in paragraphs
     )
 
@@ -1803,7 +1861,7 @@ def apply_text_marks_in_xhtml(xhtml: str, text_mark_rules: list[TextMarkRule]) -
     )
 
 
-def highlight_dialogue_html_text_nodes(fragment: str, role_rules: list[RoleRule]) -> str:
+def highlight_dialogue_html_text_nodes(fragment: str, role_context: RoleMatchContext | None) -> str:
     parts = re.split(r"(<[^>]+>)", fragment)
     highlighted: list[str] = []
     for part in parts:
@@ -1814,7 +1872,7 @@ def highlight_dialogue_html_text_nodes(fragment: str, role_rules: list[RoleRule]
             highlight_dialogue_text(
                 html.unescape(part),
                 text_mark_rules=None,
-                role_rules=role_rules,
+                role_context=role_context,
                 apply_role_names=False,
             )
         )
@@ -1825,17 +1883,19 @@ def apply_roles_in_xhtml(
     xhtml: str,
     role_rules: list[RoleRule],
     text_mark_rules: list[TextMarkRule] | None,
+    role_context: RoleMatchContext | None = None,
 ) -> str:
+    role_context = role_context or build_role_match_context(role_rules)
     generated_classes = {"role-name", "role-dialogue", "dialogue-text"}
     if text_mark_rules is not None:
         generated_classes.add("text-mark")
 
     def replace_paragraph(match: re.Match[str]) -> str:
         content = unwrap_generated_spans(match.group(2), generated_classes)
-        rendered = highlight_dialogue_html_text_nodes(content, role_rules)
+        rendered = highlight_dialogue_html_text_nodes(content, role_context)
         if text_mark_rules is not None:
             rendered = apply_text_marks_to_html_text_nodes(rendered, text_mark_rules)
-        rendered = apply_role_names_to_html_text_nodes(rendered, role_rules)
+        rendered = apply_role_names_to_html_text_nodes(rendered, role_context)
         return f"{match.group(1)}{rendered}{match.group(3)}"
 
     return re.sub(
@@ -2014,6 +2074,7 @@ def update_existing_epub(
         replacements: dict[str, bytes] = {}
         new_manifest_items: list[tuple[str, str, str, str]] = []
         changed_chapter_count = 0
+        role_context = build_role_match_context(role_rules)
 
         opf_text, metadata_updated = update_opf_metadata(opf_text, title, author, language)
 
@@ -2103,7 +2164,7 @@ def update_existing_epub(
                 if has_chapter_image_update:
                     updated = insert_chapter_image(updated, chapter_ref, chapter_image_hrefs.get(chapter_ref.path))
                 if role_rules is not None:
-                    updated = apply_roles_in_xhtml(updated, role_rules, effective_text_mark_rules)
+                    updated = apply_roles_in_xhtml(updated, role_rules, effective_text_mark_rules, role_context)
                 elif dialogue_color:
                     updated = highlight_dialogue_in_xhtml(updated)
                 if role_rules is None and effective_text_mark_rules is not None:
